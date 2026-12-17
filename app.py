@@ -1,18 +1,15 @@
 import base64
 import io
 import os
-import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import faiss
 import numpy as np
-import pypdfium2 as pdfium
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from groq import Groq
-from PIL import Image
 from pydantic import BaseModel
 from pypdf import PdfReader
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -84,42 +81,53 @@ def chunk_page_text(page_num: int, text: str, chunk_size: int = 800, overlap: in
     return out
 
 
-def ocr_pdf_page_via_groq(pdf_bytes: bytes, page_index: int, api_key: str) -> str:
-    doc = pdfium.PdfDocument(pdf_bytes)
-    try:
-        page = doc[page_index]
-        bitmap = page.render(scale=2.0)
-        pil_img: Image.Image = bitmap.to_pil().convert("RGB")
-        pil_img.thumbnail((1600, 1600))
+def guess_mime_from_name(name: str) -> str:
+    lower = (name or "").lower()
+    if lower.endswith(".png"):
+        return "image/png"
+    if lower.endswith(".webp"):
+        return "image/webp"
+    return "image/jpeg"
 
-        buf = io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=85)
-        b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
-    finally:
-        doc.close()
+
+def ocr_page_images_via_groq(page, page_num: int, api_key: str) -> str:
+    images = getattr(page, "images", None) or []
+    if not images:
+        return ""
+
+    content_blocks = [
+        {
+            "type": "text",
+            "text": (
+                f"Extract all readable text and table values from Page {page_num} "
+                "accurately. Preserve food names, units, and numeric values."
+            ),
+        }
+    ]
+
+    added = 0
+    for img in images:
+        raw_bytes = getattr(img, "data", None)
+        if not raw_bytes or len(raw_bytes) > 4_000_000:
+            continue
+        mime = guess_mime_from_name(getattr(img, "name", "page.jpg"))
+        b64_img = base64.b64encode(raw_bytes).decode("utf-8")
+        content_blocks.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{b64_img}"},
+        })
+        added += 1
+        if added >= 2:
+            break
+
+    if added == 0:
+        return ""
 
     client = Groq(api_key=api_key)
     resp = client.chat.completions.create(
         model=GROQ_VISION_MODEL,
         temperature=0.0,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            f"Extract all readable text and table values from Page {page_index + 1} "
-                            "accurately. Preserve food names, units, and numeric values."
-                        ),
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
-                    },
-                ],
-            }
-        ],
+        messages=[{"role": "user", "content": content_blocks}],
     )
     return (resp.choices[0].message.content or "").strip()
 
@@ -137,7 +145,7 @@ def extract_chunks_from_pdf_bytes(pdf_bytes: bytes) -> tuple[list[str], int, boo
 
         if len(text) < 25 and api_key and ocr_count < MAX_OCR_PAGES:
             try:
-                ocr_text = ocr_pdf_page_via_groq(pdf_bytes, idx, api_key)
+                ocr_text = ocr_page_images_via_groq(page, page_num, api_key)
                 if ocr_text:
                     text = ocr_text
                     ocr_count += 1
@@ -164,7 +172,7 @@ def index_pdf_bytes(filename: str, pdf_bytes: bytes) -> dict:
 
     chunks, ocr_count, used_ocr = extract_chunks_from_pdf_bytes(pdf_bytes)
     if not chunks:
-        raise ValueError("No readable text or OCR content could be extracted from this PDF.")
+        raise ValueError("No readable text or image content could be extracted from this PDF.")
 
     retriever = TfidfFaissRetriever(chunks)
     chunk_count = len(chunks)
@@ -476,7 +484,7 @@ def home():
               <input type="file" id="pdfFile" accept="application/pdf,.pdf" />
               <button class="btn-upload" onclick="uploadPdf()">Upload & Index PDF</button>
             </div>
-            <div class="status-msg" id="uploadStatus">Scanned pages with little/no text automatically run OCR via Groq vision.</div>
+            <div class="status-msg" id="uploadStatus">Scanned pages with embedded images automatically run OCR via Groq vision.</div>
           </div>
 
           <div class="card">
