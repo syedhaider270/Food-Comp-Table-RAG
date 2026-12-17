@@ -1,8 +1,8 @@
-fastapi==0.115.6
-uvicorn==0.34.0
-groq==0.13.1
-faiss-cpu==1.9.0.post1
-sentence-transformers==3.3.1
-numpy==1.26.4
-pypdf==5.1.0
-python-multipart==0.0.20
+fastapi>=0.115.6
+uvicorn>=0.34.0
+groq>=0.13.1
+faiss-cpu==1.16.1
+sentence-transformers>=3.3.1
+numpy>=1.26.4
+pypdf>=5.1.0
+python-multipart>=0.0.20
