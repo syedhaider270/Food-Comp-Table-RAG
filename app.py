@@ -2,21 +2,61 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import faiss
+import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from groq import Groq
 from pydantic import BaseModel
 from pypdf import PdfReader
-
-from retriever import LowMemoryRetriever
+from sklearn.feature_extraction.text import TfidfVectorizer
 
 PDF_CANDIDATES = [
     Path("data/food_composition_table.pdf"),
     Path("food_composition_table.pdf"),
 ]
 
-retriever: LowMemoryRetriever | None = None
+
+class TfidfFaissRetriever:
+    def __init__(self, chunks: list[str]):
+        self.chunks = chunks
+        self.vectorizer = TfidfVectorizer(
+            lowercase=True,
+            stop_words="english",
+            ngram_range=(1, 2),
+            max_features=20000,
+        )
+        self.index = None
+        if chunks:
+            self._build_index()
+
+    def _build_index(self) -> None:
+        matrix = self.vectorizer.fit_transform(self.chunks).astype(np.float32).toarray()
+        faiss.normalize_L2(matrix)
+        dim = matrix.shape[1]
+        self.index = faiss.IndexFlatIP(dim)
+        self.index.add(matrix)
+
+    def search(self, query: str, top_k: int = 4) -> list[dict]:
+        if not self.index or not self.chunks:
+            return []
+        q_vec = self.vectorizer.transform([query]).astype(np.float32).toarray()
+        faiss.normalize_L2(q_vec)
+        k = min(top_k, len(self.chunks))
+        scores, indices = self.index.search(q_vec, k)
+
+        results = []
+        for score, idx in zip(scores[0], indices[0]):
+            if idx != -1:
+                results.append({
+                    "text": self.chunks[idx],
+                    "score": float(score),
+                })
+        return results
+
+
+retriever: TfidfFaissRetriever | None = None
 source_mode: str = "uninitialized"
 chunk_count: int = 0
 
@@ -61,7 +101,7 @@ def build_index_on_startup() -> None:
         ]
         source_mode = "fallback_sample"
 
-    retriever = LowMemoryRetriever(chunks)
+    retriever = TfidfFaissRetriever(chunks)
     chunk_count = len(chunks)
 
 
