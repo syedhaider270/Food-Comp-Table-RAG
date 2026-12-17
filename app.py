@@ -7,7 +7,7 @@ from pathlib import Path
 import faiss
 import numpy as np
 import pypdfium2 as pdfium
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from groq import Groq
@@ -18,7 +18,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
-MAX_OCR_PAGES = int(os.environ.get("MAX_OCR_PAGES", "10"))
+DEFAULT_MAX_OCR_PAGES = int(os.environ.get("MAX_OCR_PAGES", "5"))
 
 PDF_CANDIDATES = [
     Path("data/food_composition_table.pdf"),
@@ -83,72 +83,109 @@ def chunk_page_text(page_num: int, text: str, chunk_size: int = 800, overlap: in
     return out
 
 
-def ocr_pdf_page_via_groq(pdf_bytes: bytes, page_index: int, api_key: str) -> str:
-    doc = pdfium.PdfDocument(pdf_bytes)
-    try:
-        page = doc[page_index]
-        bitmap = page.render(scale=1.5)
-        pil_img: Image.Image = bitmap.to_pil().convert("RGB")
-        pil_img.thumbnail((1400, 1400))
+def render_page_jpeg_b64(doc: pdfium.PdfDocument, page_index: int) -> str:
+    page = doc[page_index]
+    bitmap = page.render(scale=1.15)
+    pil_img: Image.Image = bitmap.to_pil().convert("RGB")
+    pil_img.thumbnail((1150, 1150))
 
-        buf = io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=82)
-        b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
-    finally:
-        doc.close()
+    buf = io.BytesIO()
+    pil_img.save(buf, format="JPEG", quality=75)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+def ocr_batch_via_groq(batch_items: list[tuple[int, str]], api_key: str) -> dict[int, str]:
+    if not batch_items:
+        return {}
+
+    page_nums = [p_num for p_num, _ in batch_items]
+    content_blocks: list[dict] = [
+        {
+            "type": "text",
+            "text": (
+                f"Extract readable text and table values from pages {page_nums}. "
+                "Prefix each page's output clearly with '--- PAGE <number> ---' "
+                "and preserve food names, units, and numeric values."
+            ),
+        }
+    ]
+    for _, b64_img in batch_items:
+        content_blocks.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+        })
 
     client = Groq(api_key=api_key)
     resp = client.chat.completions.create(
         model=GROQ_VISION_MODEL,
         temperature=0.0,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            f"Extract all readable text and table values from Page {page_index + 1} "
-                            "accurately. Preserve food names, units, and numeric values."
-                        ),
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
-                    },
-                ],
-            }
-        ],
+        messages=[{"role": "user", "content": content_blocks}],
     )
-    return (resp.choices[0].message.content or "").strip()
+    raw = (resp.choices[0].message.content or "").strip()
+    if not raw:
+        return {}
+
+    if len(batch_items) == 1:
+        return {batch_items[0][0]: raw}
+
+    return {p_num: raw for p_num, _ in batch_items}
 
 
-def extract_chunks_from_pdf_bytes(pdf_bytes: bytes) -> tuple[list[str], int, bool, str | None]:
+def extract_chunks_from_pdf_bytes(
+    pdf_bytes: bytes, max_ocr_pages: int = DEFAULT_MAX_OCR_PAGES
+) -> tuple[list[str], int, bool, str | None]:
     reader = PdfReader(io.BytesIO(pdf_bytes))
     chunks: list[str] = []
+    page_texts: dict[int, str] = {}
+    pages_needing_ocr: list[int] = []
+
+    for idx, page in enumerate(reader.pages):
+        page_num = idx + 1
+        text = (page.extract_text() or "").strip()
+        if len(text) >= 25:
+            page_texts[page_num] = text
+        elif len(pages_needing_ocr) < max(0, max_ocr_pages):
+            pages_needing_ocr.append(idx)
+
     ocr_count = 0
     used_ocr = False
     last_ocr_error: str | None = None
     api_key = os.environ.get("GROQ_API_KEY")
 
-    for idx, page in enumerate(reader.pages):
-        page_num = idx + 1
-        text = (page.extract_text() or "").strip()
-
-        if len(text) < 25 and ocr_count < MAX_OCR_PAGES:
-            if not api_key:
-                last_ocr_error = "GROQ_API_KEY is missing, so scanned pages could not be OCR'd."
-                continue
+    if pages_needing_ocr:
+        if not api_key:
+            last_ocr_error = "GROQ_API_KEY is missing, so scanned pages could not be OCR'd."
+        else:
+            doc = pdfium.PdfDocument(pdf_bytes)
             try:
-                ocr_text = ocr_pdf_page_via_groq(pdf_bytes, idx, api_key)
-                if ocr_text:
-                    text = ocr_text
-                    ocr_count += 1
-                    used_ocr = True
-            except Exception as exc:
-                last_ocr_error = str(exc)
+                batch_size = 2
+                for i in range(0, len(pages_needing_ocr), batch_size):
+                    sub_indices = pages_needing_ocr[i : i + batch_size]
+                    batch_items: list[tuple[int, str]] = []
+                    for p_idx in sub_indices:
+                        try:
+                            b64_img = render_page_jpeg_b64(doc, p_idx)
+                            batch_items.append((p_idx + 1, b64_img))
+                        except Exception as exc:
+                            last_ocr_error = str(exc)
 
-        chunks.extend(chunk_page_text(page_num, text))
+                    if not batch_items:
+                        continue
+
+                    try:
+                        ocr_map = ocr_batch_via_groq(batch_items, api_key)
+                        for p_num, ocr_txt in ocr_map.items():
+                            if ocr_txt:
+                                page_texts[p_num] = ocr_txt
+                        ocr_count += len(batch_items)
+                        used_ocr = True
+                    except Exception as exc:
+                        last_ocr_error = str(exc)
+            finally:
+                doc.close()
+
+    for page_num in sorted(page_texts.keys()):
+        chunks.extend(chunk_page_text(page_num, page_texts[page_num]))
 
     return chunks, ocr_count, used_ocr, last_ocr_error
 
@@ -162,10 +199,14 @@ def find_pdf_path() -> Path | None:
     return None
 
 
-def index_pdf_bytes(filename: str, pdf_bytes: bytes) -> dict:
+def index_pdf_bytes(
+    filename: str, pdf_bytes: bytes, max_ocr_pages: int = DEFAULT_MAX_OCR_PAGES
+) -> dict:
     global retriever, source_mode, chunk_count, ocr_pages_used
 
-    chunks, ocr_count, used_ocr, last_ocr_error = extract_chunks_from_pdf_bytes(pdf_bytes)
+    chunks, ocr_count, used_ocr, last_ocr_error = extract_chunks_from_pdf_bytes(
+        pdf_bytes, max_ocr_pages=max_ocr_pages
+    )
     if not chunks:
         detail = "No readable text could be extracted from this PDF."
         if last_ocr_error:
@@ -245,7 +286,10 @@ def health():
 
 
 @app.post("/upload")
-async def upload_pdf(file: UploadFile = File(...)):
+async def upload_pdf(
+    file: UploadFile = File(...),
+    max_ocr_pages: int = Form(DEFAULT_MAX_OCR_PAGES),
+):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Please upload a valid .pdf file.")
 
@@ -254,7 +298,7 @@ async def upload_pdf(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     try:
-        info = index_pdf_bytes(file.filename, pdf_bytes)
+        info = index_pdf_bytes(file.filename, pdf_bytes, max_ocr_pages=max_ocr_pages)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
@@ -379,11 +423,26 @@ def home():
           gap: 12px;
         }
         input[type="file"] {
-          flex: 1 1 240px;
+          flex: 1 1 220px;
           padding: 10px;
           border: 2px dashed #a855f7;
           border-radius: 12px;
           background: #faf5ff;
+          font-size: 0.9rem;
+        }
+        .ocr-limit {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          font-size: 0.88rem;
+          font-weight: 600;
+          color: #334155;
+        }
+        input[type="number"] {
+          width: 68px;
+          padding: 9px 8px;
+          border: 2px solid #cbd5e1;
+          border-radius: 10px;
           font-size: 0.9rem;
         }
         button {
@@ -396,9 +455,13 @@ def home():
           cursor: pointer;
           transition: transform 0.12s ease, box-shadow 0.12s ease;
         }
-        button:hover {
+        button:hover:not(:disabled) {
           transform: translateY(-1px);
           box-shadow: 0 8px 20px rgba(236, 72, 153, 0.35);
+        }
+        button:disabled {
+          opacity: 0.65;
+          cursor: not-allowed;
         }
         .btn-upload {
           background: var(--grad-upload);
@@ -480,15 +543,19 @@ def home():
             <h2>1. Upload PDF (Typed or Scanned)</h2>
             <div class="upload-row">
               <input type="file" id="pdfFile" accept="application/pdf,.pdf" />
-              <button class="btn-upload" onclick="uploadPdf()">Upload & Index PDF</button>
+              <label class="ocr-limit">
+                Max OCR pages:
+                <input type="number" id="maxOcrPages" min="0" max="50" value="5" />
+              </label>
+              <button class="btn-upload" id="uploadBtn" onclick="uploadPdf()">Upload & Index PDF</button>
             </div>
-            <div class="status-msg" id="uploadStatus">Scanned pages automatically render and run OCR via Groq vision.</div>
+            <div class="status-msg" id="uploadStatus">Tip: Keep "Max OCR pages" small (e.g., 3–6) for faster uploads on free hosting.</div>
           </div>
 
           <div class="card">
             <h2>2. Ask About Food & Nutrition Values</h2>
             <textarea id="question" placeholder="Example: What is the energy, protein, fat, and carbohydrate content per 100g of Roti?"></textarea>
-            <button class="btn-ask" onclick="askQuestion()">Get Answer</button>
+            <button class="btn-ask" id="askBtn" onclick="askQuestion()">Get Answer</button>
             <div class="answer-box" id="answerBox">Your answer will appear here...</div>
             <div class="sources" id="sourcesBox"></div>
           </div>
@@ -508,6 +575,8 @@ def home():
 
         async function uploadPdf() {
           const input = document.getElementById("pdfFile");
+          const maxPagesInput = document.getElementById("maxOcrPages");
+          const uploadBtn = document.getElementById("uploadBtn");
           const statusEl = document.getElementById("uploadStatus");
           if (!input.files || !input.files[0]) {
             statusEl.textContent = "Please choose a PDF file first.";
@@ -515,7 +584,10 @@ def home():
           }
           const formData = new FormData();
           formData.append("file", input.files[0]);
-          statusEl.textContent = "Uploading and running text/OCR extraction...";
+          formData.append("max_ocr_pages", String(Math.max(0, Math.min(50, Number(maxPagesInput.value) || 5))));
+
+          uploadBtn.disabled = true;
+          statusEl.textContent = "Uploading and running batched text/OCR extraction...";
           try {
             const res = await fetch("/upload", { method: "POST", body: formData });
             const data = await res.json();
@@ -527,7 +599,9 @@ def home():
               `Indexed "${data.filename}" — ${data.chunks_indexed} chunks (OCR pages: ${data.ocr_pages}).`;
             refreshHealth();
           } catch (err) {
-            statusEl.textContent = "Network error while uploading PDF.";
+            statusEl.textContent = "Request timed out or network error — try a lower Max OCR pages value.";
+          } finally {
+            uploadBtn.disabled = false;
           }
         }
 
@@ -535,9 +609,11 @@ def home():
           const qEl = document.getElementById("question");
           const ansEl = document.getElementById("answerBox");
           const srcEl = document.getElementById("sourcesBox");
+          const askBtn = document.getElementById("askBtn");
           const question = qEl.value.trim();
           if (!question) return;
 
+          askBtn.disabled = true;
           ansEl.textContent = "Retrieving relevant sections and generating answer...";
           srcEl.innerHTML = "";
           try {
@@ -559,6 +635,8 @@ def home():
             }
           } catch (_) {
             ansEl.textContent = "Network error while querying /ask.";
+          } finally {
+            askBtn.disabled = false;
           }
         }
 
