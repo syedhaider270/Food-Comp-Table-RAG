@@ -12,6 +12,8 @@ from pydantic import BaseModel
 from pypdf import PdfReader
 from sklearn.feature_extraction.text import TfidfVectorizer
 
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+
 PDF_CANDIDATES = [
     Path("data/food_composition_table.pdf"),
     Path("food_composition_table.pdf"),
@@ -135,6 +137,7 @@ class AskResponse(BaseModel):
 def health():
     return {
         "status": "ok",
+        "model": GROQ_MODEL,
         "source_mode": source_mode,
         "chunks_indexed": chunk_count,
     }
@@ -197,7 +200,7 @@ def ask(payload: AskRequest):
 
     client = Groq(api_key=api_key)
     completion = client.chat.completions.create(
-        model="llama-3.1-8b-instant",
+        model=GROQ_MODEL,
         temperature=0.2,
         messages=[
             {
