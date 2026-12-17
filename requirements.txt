@@ -1,5 +1,6 @@
 fastapi>=0.115.6
 uvicorn>=0.34.0
+gradio>=6.0.0
 groq>=0.13.1
 faiss-cpu==1.16.1
 scikit-learn>=1.5.0
