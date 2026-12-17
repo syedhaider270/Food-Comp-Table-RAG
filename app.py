@@ -17,8 +17,8 @@ from pypdf import PdfReader
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
-GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
-MAX_OCR_PAGES = int(os.environ.get("MAX_OCR_PAGES", "20"))
+GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
+MAX_OCR_PAGES = int(os.environ.get("MAX_OCR_PAGES", "10"))
 
 PDF_CANDIDATES = [
     Path("data/food_composition_table.pdf"),
